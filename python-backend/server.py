@@ -37,7 +37,13 @@ from chatkit.types import (
 )
 from chatkit.store import NotFoundError
 
-from airline.context import AirlineAgentChatContext, AirlineAgentContext, create_initial_context, public_context
+from airline.context import (
+    AirlineAgentChatContext,
+    AirlineAgentContext,
+    create_initial_context,
+    is_clear_user_approval,
+    public_context,
+)
 from airline.agents import (
     booking_cancellation_agent,
     faq_agent,
@@ -134,6 +140,15 @@ def _parse_tool_args(raw_args: Any) -> Any:
         except Exception:
             return raw_args
     return raw_args
+
+
+def _tool_output_for_display(output: Any) -> Any:
+    """Keep model-only tool-data delimiters out of the runner display."""
+    prefix = '<tool_output name="issue_compensation">\n'
+    suffix = "\n</tool_output>"
+    if isinstance(output, str) and output.startswith(prefix) and output.endswith(suffix):
+        return output[len(prefix):-len(suffix)]
+    return output
 
 
 @dataclass
@@ -299,12 +314,13 @@ class AirlineServer(ChatKitServer[dict[str, Any]]):
                 )
                 events.append(ev)
             elif isinstance(item, ToolCallOutputItem):
+                display_output = _tool_output_for_display(item.output)
                 ev = AgentEvent(
                     id=uuid4().hex,
                     type="tool_output",
                     agent=item.agent.name,
-                    content=self._truncate(str(item.output)),
-                    metadata={"tool_result": self._truncate(item.output)},
+                    content=self._truncate(str(display_output)),
+                    metadata={"tool_result": self._truncate(display_output)},
                     timestamp=now_ms,
                 )
                 events.append(ev)
@@ -321,6 +337,10 @@ class AirlineServer(ChatKitServer[dict[str, Any]]):
         user_text = ""
         if input_user_message is not None:
             user_text = _user_message_to_text(input_user_message)
+            # Only a new end-user message can approve a pending action.
+            state.context.last_user_message = user_text
+            if state.context.pending_action and not is_clear_user_approval(user_text):
+                state.context.pending_action = None
             state.input_items.append({"content": user_text, "role": "user"})
 
         previous_context = public_context(state.context)
