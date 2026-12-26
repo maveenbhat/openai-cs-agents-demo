@@ -127,6 +127,9 @@ def refunds_compensation_instructions(
         f"Current case id: {case_id}.\n"
         "3. Confirm what was issued and what receipts to keep. If they need baggage help, hand off to the Baggage Agent; otherwise return to Triage when done.\n"
         "Operate autonomously: chain multiple tool calls in your turn without waiting for user input when sufficient data exists. Only emit one handoff per message (usually to FAQ for policy if not consulted yet, then Baggage if needed, else Triage)."
+        "\n\nIf `{confirmation}` is missing or empty, ask the customer for the booking confirmation code and stop before any policy lookup or compensation action."
+        "\nWhen a delay is the reason for compensation, only call `issue_compensation` after a policy check confirms the delay is over 3 hours or the customer had a missed connection."
+        "\nAfter any compensation or support action, clearly say what was issued and tell the customer which receipts to keep, without claiming success unless a tool result shows it."
     )
 
 
