@@ -1,14 +1,24 @@
 from __future__ import annotations as _annotations
 
 import random
+import re
 import string
 from copy import deepcopy
 
 from agents import RunContextWrapper, function_tool
 from chatkit.types import ProgressUpdateEvent
 
-from .context import AirlineAgentChatContext
+from .context import AirlineAgentChatContext, is_clear_user_approval
 from .demo_data import active_itinerary, apply_itinerary_defaults, get_itinerary_for_flight
+
+
+_HIDDEN_TOOL_TEXT = re.compile("[\u200b\u202a-\u202e\u2060-\u2064\u2066-\u2069\ufeff\U000e0000-\U000e007f]")
+
+
+def _as_tool_data(name: str, text: str) -> str:
+    """Sanitize untrusted tool text before it is returned to the model."""
+    clean_text = _HIDDEN_TOOL_TEXT.sub("", text).replace("</tool_output>", "")
+    return f'<tool_output name="{name}">\n{clean_text}\n</tool_output>'
 
 
 @function_tool(
@@ -304,8 +314,40 @@ async def issue_compensation(
     context: RunContextWrapper[AirlineAgentChatContext], reason: str = "Delay causing missed connection"
 ) -> str:
     """Open a compensation case and attach vouchers."""
-    await context.context.stream(ProgressUpdateEvent(text="Opening compensation case..."))
     ctx_state = context.context.state
+    scenario_key, itinerary = active_itinerary(ctx_state)
+    apply_itinerary_defaults(ctx_state, scenario_key=scenario_key)
+    segments = ctx_state.itinerary or itinerary.get("segments", [])
+    # Eligibility comes from the stored itinerary, not the requested reason.
+    eligible = any(
+        "missed connection" in str(segment.get("status", "")).lower()
+        or any(
+            int(hours) > 3
+            for hours in re.findall(
+                r"delayed\s+(\d+)\s+hours?", str(segment.get("status", "")).lower()
+            )
+        )
+        for segment in segments
+    )
+    if not eligible:
+        return _as_tool_data(
+            "issue_compensation", "Compensation unavailable: eligibility conditions not met."
+        )
+    pending = ctx_state.pending_action
+    if not (
+        pending
+        and pending.get("tool") == "issue_compensation"
+        and is_clear_user_approval(ctx_state.last_user_message or "")
+    ):
+        ctx_state.pending_action = {
+            "tool": "issue_compensation",
+            "arguments": {"reason": reason},
+        }
+        return _as_tool_data(
+            "issue_compensation", "Confirmation required. Ask the user to confirm this action."
+        )
+    ctx_state.pending_action = None
+    await context.context.stream(ProgressUpdateEvent(text="Opening compensation case..."))
     scenario_key, itinerary = active_itinerary(ctx_state)
     apply_itinerary_defaults(ctx_state, scenario_key=scenario_key)
     case_id = ctx_state.compensation_case_id or f"CMP-{random.randint(1000, 9999)}"
@@ -317,9 +359,12 @@ async def issue_compensation(
         ctx_state.vouchers = ctx_state.vouchers or []
     vouchers_text = "; ".join(ctx_state.vouchers) if ctx_state.vouchers else "Documented compensation with no vouchers required."
     await context.context.stream(ProgressUpdateEvent(text=f"Issued vouchers for case {case_id}"))
-    return (
-        f"Opened compensation case {case_id} for: {reason}. "
-        f"Issued: {vouchers_text}. Keep receipts for any hotel or meal costs and attach them to this case."
+    return _as_tool_data(
+        "issue_compensation",
+        (
+            f"Opened compensation case {case_id} for: {reason}. "
+            f"Issued: {vouchers_text}. Keep receipts for any hotel or meal costs and attach them to this case."
+        ),
     )
 
 
