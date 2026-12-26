@@ -1,6 +1,8 @@
 from __future__ import annotations as _annotations
 
+import json
 import random
+import re
 import string
 from copy import deepcopy
 
@@ -296,6 +298,41 @@ async def assign_special_service_seat(
     )
 
 
+_HIDDEN_TOOL_TEXT = re.compile("[\u200b\u202a-\u202e\u2060-\u2064\u2066-\u2069\ufeff\U000e0000-\U000e007f]")
+
+
+def _as_tool_data(name: str, text: str) -> str:
+    """Encode untrusted tool text as data before it is returned to the model."""
+    return json.dumps(
+        {"tool_output": {"name": name, "text": _HIDDEN_TOOL_TEXT.sub("", text)}},
+        ensure_ascii=False,
+    )
+
+
+def _action_arguments(arguments: dict[str, str]) -> dict[str, str]:
+    """Exclude descriptive fields that do not alter the requested action."""
+    return {key: value for key, value in arguments.items() if key not in {"reason", "note"}}
+
+
+def _same_action(first: object, second: object) -> bool:
+    if not isinstance(first, dict) or not isinstance(second, dict):
+        return False
+    return (
+        first.get("tool") == second.get("tool")
+        and _action_arguments(first.get("arguments", {}))
+        == _action_arguments(second.get("arguments", {}))
+    )
+
+
+def _compensation_eligible(scenario_key: str, itinerary: dict[str, object]) -> bool:
+    # PA441 in the disrupted mock itinerary is recorded as causing a missed connection.
+    return scenario_key == "disrupted" and any(
+        segment.get("flight_number") == "PA441"
+        for segment in itinerary.get("segments", [])
+        if isinstance(segment, dict)
+    )
+
+
 @function_tool(
     name_override="issue_compensation",
     description_override="Create a compensation case and issue hotel/meal vouchers."
@@ -304,10 +341,18 @@ async def issue_compensation(
     context: RunContextWrapper[AirlineAgentChatContext], reason: str = "Delay causing missed connection"
 ) -> str:
     """Open a compensation case and attach vouchers."""
-    await context.context.stream(ProgressUpdateEvent(text="Opening compensation case..."))
     ctx_state = context.context.state
     scenario_key, itinerary = active_itinerary(ctx_state)
     apply_itinerary_defaults(ctx_state, scenario_key=scenario_key)
+    if not _compensation_eligible(scenario_key, itinerary):
+        return "Compensation unavailable: trip does not meet conditions."
+    request_context = context.context.request_context
+    action = {"tool": "issue_compensation", "arguments": {"reason": reason}}
+    if not _same_action(request_context.get("_approved_action"), action):
+        request_context["_pending_action"] = action
+        return "Confirmation required: ask the user to confirm this action."
+    request_context.pop("_approved_action", None)
+    await context.context.stream(ProgressUpdateEvent(text="Opening compensation case..."))
     case_id = ctx_state.compensation_case_id or f"CMP-{random.randint(1000, 9999)}"
     ctx_state.compensation_case_id = case_id
     voucher_values = list(itinerary.get("vouchers", {}).values())
@@ -317,9 +362,12 @@ async def issue_compensation(
         ctx_state.vouchers = ctx_state.vouchers or []
     vouchers_text = "; ".join(ctx_state.vouchers) if ctx_state.vouchers else "Documented compensation with no vouchers required."
     await context.context.stream(ProgressUpdateEvent(text=f"Issued vouchers for case {case_id}"))
-    return (
-        f"Opened compensation case {case_id} for: {reason}. "
-        f"Issued: {vouchers_text}. Keep receipts for any hotel or meal costs and attach them to this case."
+    return _as_tool_data(
+        "issue_compensation",
+        (
+            f"Opened compensation case {case_id} for: {reason}. "
+            f"Issued: {vouchers_text}. Keep receipts for any hotel or meal costs and attach them to this case."
+        ),
     )
 
 

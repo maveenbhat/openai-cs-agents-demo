@@ -5,6 +5,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 import asyncio
 import json
+import re
 from typing import Any, AsyncIterator, Dict, List, Optional
 from uuid import uuid4
 
@@ -136,6 +137,36 @@ def _parse_tool_args(raw_args: Any) -> Any:
     return raw_args
 
 
+def _tool_output_for_display(output: Any) -> Any:
+    if not isinstance(output, str):
+        return output
+    try:
+        payload = json.loads(output)
+    except (TypeError, ValueError):
+        return output
+    tool_output = payload.get("tool_output") if isinstance(payload, dict) else None
+    if (
+        isinstance(tool_output, dict)
+        and tool_output.get("name") == "issue_compensation"
+        and isinstance(tool_output.get("text"), str)
+    ):
+        # Keep the model-only data envelope out of the runner display.
+        return tool_output["text"]
+    return output
+
+
+def _is_user_approval(message: str) -> bool:
+    normalized = message.lower().replace("’", "'")
+    refusal = re.search(
+        r"\b(?:no|not|never|stop|cancel|wait)\b|\b(?:do|ca|wo|is|are|was|were|could|should|would|did|does|has|have|had|must|need|might|sha|ai)n'?t\b",
+        normalized,
+    )
+    words = re.sub(r"[^\w\s]", " ", normalized)
+    starts_yes = re.match(r"\s*(?:yes|yep|sure|ok|okay|please\s+do|go\s+ahead|confirm)\b", words)
+    changes = re.search(r"\b(?:but|instead|change|different|rather|except)\b", words)
+    return bool(starts_yes and not refusal and "?" not in message and not changes)
+
+
 @dataclass
 class ConversationState:
     input_items: List[Any] = field(default_factory=list)
@@ -143,6 +174,8 @@ class ConversationState:
     current_agent_name: str = triage_agent.name
     events: List[AgentEvent] = field(default_factory=list)
     guardrails: List[GuardrailCheck] = field(default_factory=list)
+    pending_action: Optional[Dict[str, Any]] = None
+    approved_action: Optional[Dict[str, Any]] = None
 
 
 class AirlineServer(ChatKitServer[dict[str, Any]]):
@@ -299,12 +332,13 @@ class AirlineServer(ChatKitServer[dict[str, Any]]):
                 )
                 events.append(ev)
             elif isinstance(item, ToolCallOutputItem):
+                display_output = _tool_output_for_display(item.output)
                 ev = AgentEvent(
                     id=uuid4().hex,
                     type="tool_output",
                     agent=item.agent.name,
-                    content=self._truncate(str(item.output)),
-                    metadata={"tool_result": self._truncate(item.output)},
+                    content=self._truncate(str(display_output)),
+                    metadata={"tool_result": self._truncate(display_output)},
                     timestamp=now_ms,
                 )
                 events.append(ev)
@@ -322,7 +356,15 @@ class AirlineServer(ChatKitServer[dict[str, Any]]):
         if input_user_message is not None:
             user_text = _user_message_to_text(input_user_message)
             state.input_items.append({"content": user_text, "role": "user"})
+            if state.pending_action:
+                state.approved_action = state.pending_action if _is_user_approval(user_text) else None
+                state.pending_action = None
+            else:
+                state.approved_action = None
 
+        # These values are private to this request; tools update the persisted conversation state below.
+        context["_pending_action"] = state.pending_action
+        context["_approved_action"] = state.approved_action if input_user_message is not None else None
         previous_context = public_context(state.context)
         chat_context = AirlineAgentChatContext(
             thread=thread,
@@ -393,8 +435,12 @@ class AirlineServer(ChatKitServer[dict[str, Any]]):
                         },
                     )
         except MaxTurnsExceeded:
+            state.pending_action = context.get("_pending_action")
+            state.approved_action = None
             await self._broadcast_state(thread, context)
         except InputGuardrailTripwireTriggered as exc:
+            state.pending_action = context.get("_pending_action")
+            state.approved_action = None
             failed_guardrail = exc.guardrail_result.guardrail
             gr_output = exc.guardrail_result.output.output_info
             reasoning = getattr(gr_output, "reasoning", "")
@@ -424,6 +470,8 @@ class AirlineServer(ChatKitServer[dict[str, Any]]):
             )
             return
         state.input_items = result.to_input_list()
+        state.pending_action = context.get("_pending_action")
+        state.approved_action = None
         remaining_items = result.new_items[streamed_items_seen:]
         new_events, active_agent = self._record_events(remaining_items, state.current_agent_name, thread.id)
         state.events.extend(new_events)
