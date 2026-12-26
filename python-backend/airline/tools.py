@@ -1,6 +1,7 @@
 from __future__ import annotations as _annotations
 
 import random
+import re
 import string
 from copy import deepcopy
 
@@ -296,16 +297,53 @@ async def assign_special_service_seat(
     )
 
 
+def _compensation_is_eligible(ctx_state) -> bool:
+    # Hydrate from the same itinerary data used by the app's flight tools.
+    scenario_key, itinerary = active_itinerary(ctx_state)
+    apply_itinerary_defaults(ctx_state, scenario_key=scenario_key)
+    for segment in ctx_state.itinerary or itinerary.get("segments", []):
+        status = segment.get("status", "").lower()
+        if "missed connection" in status:
+            return True
+        delay = re.search(r"delayed\s+(\d+)\s+hours?", status)
+        if delay and int(delay.group(1)) > 3:
+            return True
+    return False
+
+
+def _compensation_is_approved(ctx_state, reason: str) -> bool:
+    if (
+        ctx_state.pending_action_name != "issue_compensation"
+        or not ctx_state.pending_action_approved
+    ):
+        ctx_state.pending_action_name = "issue_compensation"
+        ctx_state.pending_action_args = {"reason": reason}
+        ctx_state.pending_action_approved = False
+        return False
+    pending_args = ctx_state.pending_action_args or {}
+    # Reasons explain an action but do not change the compensation being issued.
+    if {key: value for key, value in pending_args.items() if key != "reason"} != {}:
+        return False
+    ctx_state.pending_action_name = None
+    ctx_state.pending_action_args = None
+    ctx_state.pending_action_approved = False
+    return True
+
+
 @function_tool(
     name_override="issue_compensation",
-    description_override="Create a compensation case and issue hotel/meal vouchers."
+    description_override="Use this tool to create a compensation case and issue hotel or meal vouchers when the reason for compensation is already known from the current context. Do not use it if you still need to ask the user for the reason or if the case details depend on information you do not have yet. The only argument is `reason`, a string explaining why compensation is being issued, such as a delay causing a missed connection. If sufficient context exists, call this tool directly without pausing to ask for more input. Do not use it for unrelated requests or for general policy questions."
 )
 async def issue_compensation(
     context: RunContextWrapper[AirlineAgentChatContext], reason: str = "Delay causing missed connection"
 ) -> str:
     """Open a compensation case and attach vouchers."""
-    await context.context.stream(ProgressUpdateEvent(text="Opening compensation case..."))
     ctx_state = context.context.state
+    if not _compensation_is_eligible(ctx_state):
+        return "Compensation unavailable: the trip does not meet compensation conditions."
+    if not _compensation_is_approved(ctx_state, reason):
+        return "Confirmation required: ask the user to confirm issuing compensation before trying again."
+    await context.context.stream(ProgressUpdateEvent(text="Opening compensation case..."))
     scenario_key, itinerary = active_itinerary(ctx_state)
     apply_itinerary_defaults(ctx_state, scenario_key=scenario_key)
     case_id = ctx_state.compensation_case_id or f"CMP-{random.randint(1000, 9999)}"

@@ -5,6 +5,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 import asyncio
 import json
+import re
 from typing import Any, AsyncIterator, Dict, List, Optional
 from uuid import uuid4
 
@@ -134,6 +135,36 @@ def _parse_tool_args(raw_args: Any) -> Any:
         except Exception:
             return raw_args
     return raw_args
+
+
+def _is_clear_confirmation(message: str) -> bool:
+    text = message.lower()
+    words = re.findall(r"[a-z]+", text)
+    refusal = re.search(
+        r"\b(?:no|not|never|stop|cancel|wait)\b|\b[a-z]+n['’]t\b|\b(?:dont|doesnt|didnt|isnt|arent|wasnt|werent|havent|hasnt|hadnt|wouldnt|shouldnt|couldnt|wont|cant|mustnt|mightnt|neednt|shant)\b",
+        text,
+    )
+    question_or_change = "?" in text or any(
+        word in {"what", "when", "where", "why", "how", "which", "who", "can", "could", "would", "but", "instead", "change", "different", "rather", "except"}
+        for word in words
+    )
+    starts_yes = (
+        bool(words)
+        and (words[0] in {"yes", "yep", "sure", "ok", "confirm"}
+             or words[:2] in (["please", "do"], ["go", "ahead"]))
+    )
+    return starts_yes and not refusal and not question_or_change
+
+
+def _record_user_confirmation(ctx: AirlineAgentContext, message: str) -> None:
+    if ctx.pending_action_name is None:
+        return
+    if _is_clear_confirmation(message):
+        ctx.pending_action_approved = True
+    else:
+        ctx.pending_action_name = None
+        ctx.pending_action_args = None
+        ctx.pending_action_approved = False
 
 
 @dataclass
@@ -321,6 +352,7 @@ class AirlineServer(ChatKitServer[dict[str, Any]]):
         user_text = ""
         if input_user_message is not None:
             user_text = _user_message_to_text(input_user_message)
+            _record_user_confirmation(state.context, user_text)
             state.input_items.append({"content": user_text, "role": "user"})
 
         previous_context = public_context(state.context)
