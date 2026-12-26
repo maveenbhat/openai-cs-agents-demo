@@ -1,14 +1,73 @@
 from __future__ import annotations as _annotations
 
 import random
+import re
 import string
 from copy import deepcopy
+
+
+_pending_compensation_actions: dict[str, dict[str, object]] = {}
+_approved_compensation_actions: set[str] = set()
+
+
+def _is_clear_confirmation(message: str) -> bool:
+    normalized = re.sub(r"[^\w\s]", " ", message.lower()).strip()
+    words = normalized.split()
+    if not words or "no" in words or "?" in message:
+        return False
+    if any(word in words for word in ("change", "instead", "different", "but")):
+        return False
+    if any(word in words for word in ("what", "why", "how", "when", "where", "which", "can", "could", "would")):
+        return False
+    return (
+        words[0] in {"yes", "yep", "sure", "ok", "okay", "confirm"}
+        or words[:2] in (["please", "do"], ["go", "ahead"])
+    )
+
+
+def record_compensation_response(thread_id: str, message: str) -> None:
+    """Record whether the user's next message approves the pending compensation action."""
+    if thread_id not in _pending_compensation_actions:
+        return
+    if _is_clear_confirmation(message):
+        _approved_compensation_actions.add(thread_id)
+    else:
+        _pending_compensation_actions.pop(thread_id, None)
+        _approved_compensation_actions.discard(thread_id)
+
+
+def compensation_pending_action(thread_id: str) -> dict[str, object] | None:
+    pending = _pending_compensation_actions.get(thread_id)
+    return dict(pending) if pending else None
 
 from agents import RunContextWrapper, function_tool
 from chatkit.types import ProgressUpdateEvent
 
 from .context import AirlineAgentChatContext
 from .demo_data import active_itinerary, apply_itinerary_defaults, get_itinerary_for_flight
+
+
+def _compensation_is_eligible(itinerary: dict) -> bool:
+    """Check the compensation policy against the stored itinerary data."""
+    for segment in itinerary.get("segments", []):
+        if not isinstance(segment, dict):
+            continue
+        if segment.get("missed_connection") is True:
+            return True
+        status = str(segment.get("status", "")).lower()
+        if "missed connection" in status:
+            return True
+        if "delay" in status:
+            delay = re.search(
+                r"(\d+)\s*(?:hours?|hrs?|h)(?:\s*(\d+)\s*(?:minutes?|mins?|m))?",
+                status,
+            )
+            if delay and int(delay.group(1)) * 60 + int(delay.group(2) or 0) > 180:
+                return True
+        delay_minutes = segment.get("delay_minutes")
+        if isinstance(delay_minutes, (int, float)) and delay_minutes > 180:
+            return True
+    return False
 
 
 @function_tool(
@@ -298,16 +357,28 @@ async def assign_special_service_seat(
 
 @function_tool(
     name_override="issue_compensation",
-    description_override="Create a compensation case and issue hotel/meal vouchers."
+    description_override="Use this tool to create a compensation case and issue hotel or meal vouchers when the disruption reason is already known and enough information is available to proceed. Do not use it if you need to ask the user for missing details first or if a policy/FAQ lookup is needed before deciding; in those cases, call the needed tool(s) first and, when sufficient data exists, chain the relevant tool calls in the same turn without waiting for the user. The only required argument is reason, a short string explaining why compensation is being issued (for example, a delay causing a missed connection)."
 )
 async def issue_compensation(
     context: RunContextWrapper[AirlineAgentChatContext], reason: str = "Delay causing missed connection"
 ) -> str:
     """Open a compensation case and attach vouchers."""
-    await context.context.stream(ProgressUpdateEvent(text="Opening compensation case..."))
     ctx_state = context.context.state
     scenario_key, itinerary = active_itinerary(ctx_state)
     apply_itinerary_defaults(ctx_state, scenario_key=scenario_key)
+    if not _compensation_is_eligible(itinerary):
+        return "Compensation is unavailable: the itinerary does not show a delay over 3 hours or a missed connection."
+    thread_id = context.context.thread.id
+    if thread_id not in _approved_compensation_actions:
+        # Only a subsequent message from the user can approve this action.
+        _pending_compensation_actions[thread_id] = {
+            "tool": "issue_compensation",
+            "arguments": {"reason": reason},
+        }
+        return "User confirmation is required before issuing compensation. Ask the user to confirm."
+    _approved_compensation_actions.discard(thread_id)
+    _pending_compensation_actions.pop(thread_id, None)
+    await context.context.stream(ProgressUpdateEvent(text="Opening compensation case..."))
     case_id = ctx_state.compensation_case_id or f"CMP-{random.randint(1000, 9999)}"
     ctx_state.compensation_case_id = case_id
     voucher_values = list(itinerary.get("vouchers", {}).values())

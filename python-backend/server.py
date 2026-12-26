@@ -38,6 +38,7 @@ from chatkit.types import (
 from chatkit.store import NotFoundError
 
 from airline.context import AirlineAgentChatContext, AirlineAgentContext, create_initial_context, public_context
+from airline.tools import compensation_pending_action, record_compensation_response
 from airline.agents import (
     booking_cancellation_agent,
     faq_agent,
@@ -143,6 +144,7 @@ class ConversationState:
     current_agent_name: str = triage_agent.name
     events: List[AgentEvent] = field(default_factory=list)
     guardrails: List[GuardrailCheck] = field(default_factory=list)
+    pending_action: Optional[Dict[str, object]] = None
 
 
 class AirlineServer(ChatKitServer[dict[str, Any]]):
@@ -321,6 +323,8 @@ class AirlineServer(ChatKitServer[dict[str, Any]]):
         user_text = ""
         if input_user_message is not None:
             user_text = _user_message_to_text(input_user_message)
+            record_compensation_response(thread.id, user_text)
+            state.pending_action = compensation_pending_action(thread.id)
             state.input_items.append({"content": user_text, "role": "user"})
 
         previous_context = public_context(state.context)
@@ -424,6 +428,7 @@ class AirlineServer(ChatKitServer[dict[str, Any]]):
             )
             return
         state.input_items = result.to_input_list()
+        state.pending_action = compensation_pending_action(thread.id)
         remaining_items = result.new_items[streamed_items_seen:]
         new_events, active_agent = self._record_events(remaining_items, state.current_agent_name, thread.id)
         state.events.extend(new_events)
