@@ -20,6 +20,9 @@ class AirlineAgentContext(BaseModel):
     special_service_note: str | None = None
     origin: str | None = None
     destination: str | None = None
+    pending_action_name: str | None = None
+    pending_action_args: dict[str, object] | None = None
+    pending_action_approved: bool = False
 
 
 class AirlineAgentChatContext(AgentContext[dict]):
